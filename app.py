@@ -8,7 +8,7 @@ import hashlib
 import threading
 import webbrowser
 from datetime import datetime, timezone, timedelta
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 import requests
 from bs4 import BeautifulSoup
 from PIL import Image as PILImage
@@ -155,31 +155,6 @@ HTML_TEMPLATE = r"""
       outline: none;
     }
     .room-controls input:focus { border-color: #ff8fab; }
-    .bookmarklet-box {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-      background: rgba(255, 240, 243, 0.95);
-      border: 2px dashed #ff8fab;
-      border-radius: 16px;
-      padding: 8px 14px;
-      margin-bottom: 12px;
-      font-size: 12px;
-      font-weight: 700;
-    }
-    .bm-btn {
-      display: inline-block;
-      background: linear-gradient(135deg, #ff8fab, #fb6f92);
-      color: #fff !important;
-      text-decoration: none;
-      padding: 5px 12px;
-      border-radius: 50px;
-      font-weight: 800;
-      font-size: 12px;
-      cursor: grab;
-      box-shadow: 0 3px 8px rgba(251, 111, 146, 0.35);
-    }
     .online-box {
       display: flex;
       align-items: center;
@@ -550,12 +525,6 @@ HTML_TEMPLATE = r"""
       <div class="online-box" id="onlineBox">🟢 目前在線：讀取中...</div>
     </div>
 
-    <div class="bookmarklet-box">
-      <span>⚡ 蝦皮 / momo / PChome 100% 抓價神器：</span>
-      <a id="bmLink" class="bm-btn" href="#">🛒 抓這頁進團購</a>
-      <span style="color:#7d6b66;">⬅️ 把左邊粉紅按鈕拖曳到瀏覽器「書籤列」，逛蝦皮 / momo / PChome 時點一下書籤即可自動帶入品名、價格與圖片！</span>
-    </div>
-
     <div id="announceBar" class="announce-bar"></div>
     <div id="countdownBar" class="countdown-bar"></div>
 
@@ -694,6 +663,7 @@ HTML_TEMPLATE = r"""
     const CURRENCIES = ["KRW", "JPY", "CNY", "USD", "AUD", "TWD"];
     const ITEM_STATUSES = ["⏳ 待下單", "🛍️ 已下單", "📦 已到貨", "❌ 斷貨"];
 
+    // 瀏覽器專屬防冒名金鑰（永久存於本機）
     let userToken = localStorage.getItem("chiikawa_utoken");
     if (!userToken) {
       userToken = "tk_" + Math.random().toString(36).slice(2) + Date.now().toString(36);
@@ -719,73 +689,9 @@ HTML_TEMPLATE = r"""
       return !isNaN(t) && Date.now() >= t;
     }
 
-    function initBookmarklet() {
-      const origin = window.location.origin;
-      const code = `(function(){
-        var u=location.href, t=document.title, img='', p=0;
-        var ogT=document.querySelector('meta[property="og:title"]');
-        if(ogT&&ogT.content) t=ogT.content;
-        var ogI=document.querySelector('meta[property="og:image"]');
-        if(ogI&&ogI.content) img=ogI.content;
-        var sels=['.priceArea b','.specialPrice .price','.prdPrice b','.pq54_N','.G27QEe','[data-testid="pdp-product-price"]','.prod_price .price','.price_value','[itemprop="price"]','.price'];
-        for(var i=0;i<sels.length;i++){
-          var el=document.querySelector(sels[i]);
-          if(el){
-            var txt=(el.content||el.innerText||'').replace(/,/g,'');
-            var m=txt.match(/\\d+(\\.\\d+)?/);
-            if(m&&parseFloat(m[0])>0){p=parseFloat(m[0]);break;}
-          }
-        }
-        if(!img){var im=document.querySelector('img[src*="ecimg"],img[src*="momoshop"],img[src*="susercontent"]');if(im)img=im.src;}
-        var q=new URLSearchParams({room:${JSON.stringify(currentRoom)},bm_url:u,bm_title:t.slice(0,100),bm_price:p,bm_img:img});
-        window.open(${JSON.stringify(origin)}+'/?'+q.toString(),'_blank');
-      })();`;
-      document.getElementById("bmLink").href = "javascript:" + encodeURIComponent(code);
-    }
-
-    async function handleBookmarkletImport() {
-      const bmUrl = urlParams.get("bm_url");
-      if (!bmUrl) return;
-      const bmTitle = urlParams.get("bm_title") || bmUrl;
-      const bmPrice = parseFloat(urlParams.get("bm_price")) || 0;
-      const bmImg = urlParams.get("bm_img") || "";
-
-      // 清除網址列參數避免重整重複加入
-      window.history.replaceState({}, "", `${window.location.pathname}?room=${encodeURIComponent(currentRoom)}`);
-
-      try {
-        const res = await fetch("/api/sign", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: bmUrl, price: bmPrice, currency: "TWD" })
-        });
-        const d = await res.json();
-        products.push({
-          id: makeId(),
-          url: bmUrl,
-          title: bmTitle,
-          img: bmImg,
-          price: bmPrice,
-          currency: "TWD",
-          options: [],
-          spec: "",
-          note: "",
-          status: "⏳ 待下單",
-          buyer: getMyName(),
-          isMine: true,
-          qty: 1,
-          checked: true,
-          sig: d.sig || ""
-        });
-        await pushState();
-        document.getElementById("statusText").innerText = `⚡ 已透過書籤抓入「${bmTitle.slice(0, 18)}...」`;
-      } catch {}
-    }
-
     window.addEventListener("DOMContentLoaded", async () => {
       document.getElementById("roomInput").value = currentRoom;
       document.getElementById("pwRoomName").innerText = currentRoom;
-      initBookmarklet();
 
       const savedPin = sessionStorage.getItem("chiikawa_admin_pin");
       if (savedPin) {
@@ -814,7 +720,6 @@ HTML_TEMPLATE = r"""
       }
 
       await pullState(true);
-      await handleBookmarkletImport();
       if (isAdmin) loadAllRooms();
 
       setInterval(() => {
@@ -1242,7 +1147,7 @@ HTML_TEMPLATE = r"""
       const seen = new Set();
       const urls = [];
       for (const part of parts) {
-        const m = part.trim().match(/^(https?://[^\s"'<>]+)/);
+        const m = part.trim().match(/^(https?:\/\/[^\s"'<>]+)/);
         if (m) {
           const clean = m[1].split("#")[0];
           if (!seen.has(clean)) {
@@ -1707,6 +1612,7 @@ def save_room_state(room_id, state):
         return False
 
 def sanitize_products_for_client(prods, utoken, is_admin):
+    """隱藏 ownerToken 不外洩，只回傳 isMine 給前端判斷編輯權"""
     safe_list = []
     for p in (prods or []):
         cp = dict(p)
@@ -1721,14 +1627,6 @@ def background_image():
     if os.path.exists(img_path):
         return send_file(img_path, mimetype="image/jpeg")
     return "", 404
-
-@app.route("/api/sign", methods=["POST"])
-def api_sign():
-    data = request.json or {}
-    u = str(data.get("url", ""))
-    p = float(data.get("price", 0) or 0)
-    c = str(data.get("currency", "TWD")).upper()
-    return jsonify({"sig": sign_price(u, p, c)})
 
 @app.route("/api/verify_admin", methods=["POST"])
 def api_verify_admin():
@@ -1851,6 +1749,7 @@ def api_state():
             cp = dict(p)
             cp.pop("isMine", None)
             old = existing_by_id.get(cp.get("id"))
+            # 保留原本商品的 ownerToken，避免團主修改時覆蓋掉原買家金鑰
             cp["ownerToken"] = old.get("ownerToken") if old else utoken
             cp["sig"] = sign_price(cp.get("url", ""), cp.get("price", 0), cp.get("currency", "TWD"))
             merged_products.append(cp)
@@ -1871,12 +1770,14 @@ def api_state():
         if not utoken:
             return jsonify({"ok": False, "error": "缺少使用者識別金鑰，請重新整理網頁"}), 400
 
+        # 嚴格依 ownerToken 區分：非本人的商品完全不動
         other_items = [p for p in existing_prods if p.get("ownerToken") != utoken]
         my_items = []
         for p in incoming_products:
             pid = p.get("id")
             old = existing_by_id.get(pid)
             if old:
+                # 既有商品：必須屬於自己才能改，且價格/幣別/狀態/買家強制維持原值
                 if old.get("ownerToken") != utoken:
                     continue
                 cp = dict(old)
@@ -1888,6 +1789,7 @@ def api_state():
                 cp["qty"] = max(1, min(99, int(p.get("qty", 1) or 1)))
                 my_items.append(cp)
             else:
+                # 新商品：必須驗證後端價格簽章，否則價格強制歸零待團主核價
                 cp = dict(p)
                 cp.pop("isMine", None)
                 url_val = str(cp.get("url", ""))
