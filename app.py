@@ -663,7 +663,6 @@ HTML_TEMPLATE = r"""
     const CURRENCIES = ["KRW", "JPY", "CNY", "USD", "AUD", "TWD"];
     const ITEM_STATUSES = ["⏳ 待下單", "🛍️ 已下單", "📦 已到貨", "❌ 斷貨"];
 
-    // 瀏覽器專屬防冒名金鑰（永久存於本機）
     let userToken = localStorage.getItem("chiikawa_utoken");
     if (!userToken) {
       userToken = "tk_" + Math.random().toString(36).slice(2) + Date.now().toString(36);
@@ -1147,7 +1146,7 @@ HTML_TEMPLATE = r"""
       const seen = new Set();
       const urls = [];
       for (const part of parts) {
-        const m = part.trim().match(/^(https?://[^\s"'<>]+)/);
+        const m = part.trim().match(/^(https?:\/\/[^\s"'<>]+)/);
         if (m) {
           const clean = m[1].split("#")[0];
           if (!seen.has(clean)) {
@@ -1557,7 +1556,8 @@ HTML_TEMPLATE = r"""
 """
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
     "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7,ja;q=0.6,ko;q=0.5"
 }
 
@@ -1612,7 +1612,6 @@ def save_room_state(room_id, state):
         return False
 
 def sanitize_products_for_client(prods, utoken, is_admin):
-    """隱藏 ownerToken 不外洩，只回傳 isMine 給前端判斷編輯權"""
     safe_list = []
     for p in (prods or []):
         cp = dict(p)
@@ -1749,7 +1748,6 @@ def api_state():
             cp = dict(p)
             cp.pop("isMine", None)
             old = existing_by_id.get(cp.get("id"))
-            # 保留原本商品的 ownerToken，避免團主修改時覆蓋掉原買家金鑰
             cp["ownerToken"] = old.get("ownerToken") if old else utoken
             cp["sig"] = sign_price(cp.get("url", ""), cp.get("price", 0), cp.get("currency", "TWD"))
             merged_products.append(cp)
@@ -1770,14 +1768,12 @@ def api_state():
         if not utoken:
             return jsonify({"ok": False, "error": "缺少使用者識別金鑰，請重新整理網頁"}), 400
 
-        # 嚴格依 ownerToken 區分：非本人的商品完全不動
         other_items = [p for p in existing_prods if p.get("ownerToken") != utoken]
         my_items = []
         for p in incoming_products:
             pid = p.get("id")
             old = existing_by_id.get(pid)
             if old:
-                # 既有商品：必須屬於自己才能改，且價格/幣別/狀態/買家強制維持原值
                 if old.get("ownerToken") != utoken:
                     continue
                 cp = dict(old)
@@ -1789,7 +1785,6 @@ def api_state():
                 cp["qty"] = max(1, min(99, int(p.get("qty", 1) or 1)))
                 my_items.append(cp)
             else:
-                # 新商品：必須驗證後端價格簽章，否則價格強制歸零待團主核價
                 cp = dict(p)
                 cp.pop("isMine", None)
                 url_val = str(cp.get("url", ""))
@@ -1884,7 +1879,7 @@ def guess_currency_by_url(url):
         return "CNY"
     if any(k in u for k in [".com.au", ".au/", "amazon.com.au"]):
         return "AUD"
-    if any(k in u for k in [".com.tw", ".tw/", "momoshop", "pchome", "shopee.tw", "pinkoi"]):
+    if any(k in u for k in [".com.tw", ".tw/", "momoshop", "momo.dm", "pchome", "books.com.tw", "shopee.tw", "pinkoi"]):
         return "TWD"
     if any(k in u for k in [".kr", "lostmanagementcities", "musinsa", "29cm", "wconcept"]):
         return "KRW"
@@ -1944,7 +1939,7 @@ def parse_options_and_stock(url, html_text, soup):
         except Exception:
             pass
 
-    if "/products/" in url:
+    if "/products/" in url and "books.com.tw" not in url:
         try:
             base = url.split("?")[0].rstrip("/")
             s_res = requests.get(f"{base}.json", headers=HEADERS, timeout=5)
@@ -1984,82 +1979,117 @@ def extract_first_number(text):
     return 0
 
 def scrape_pchome(url):
-    """PChome 24h 直接呼叫官方商品 API，速度最快且100%準確"""
+    """PChome 24h 官方 JSON API 解析（支援 -000 與一般 prod ID）"""
     m = re.search(r"/prod/([A-Za-z0-9\-]+)", url)
     if not m:
         return None
     prod_id = m.group(1)
-    api_url = f"https://ecapi-cdn.pchome.com.tw/ecshop/prodapi/v2/prod/{prod_id}&_callback=json"
-    try:
-        res = requests.get(api_url, headers=HEADERS, timeout=8)
-        raw = res.text.strip()
-        if raw.startswith("json(") and raw.endswith(");"):
-            raw = raw[5:-2]
-        elif raw.startswith("json(") and raw.endswith(")"):
-            raw = raw[5:-1]
-        data = json.loads(raw)
-        item = next(iter(data.values()))
-        title = item.get("Name", "")
-        price_obj = item.get("Price", {})
-        price_num = float(price_obj.get("P") or price_obj.get("M") or 0)
-        pic_path = item.get("Pic", {}).get("B") or item.get("Pic", {}).get("S") or ""
-        img_url = f"https://cs-a.ecimg.tw{pic_path}" if pic_path else ""
-        sig = sign_price(url, price_num, "TWD")
-        return {
-            "url": url,
-            "title": title,
-            "img": img_url,
-            "price": price_num,
-            "currency": "TWD",
-            "options": [],
-            "sig": sig
-        }
-    except Exception:
-        return None
+    pc_headers = {**HEADERS, "Referer": "https://24h.pchome.com.tw/"}
+
+    # 依序嘗試完整 ID 與補上 -000 的 API 路徑
+    candidates = [prod_id] if "-" in prod_id.split("-")[-1] and len(prod_id.split("-")) >= 3 else [f"{prod_id}-000", prod_id]
+    for cid in candidates:
+        api_url = f"https://ecapi-cdn.pchome.com.tw/ecshop/prodapi/v2/prod/{cid}&_callback=json"
+        try:
+            res = requests.get(api_url, headers=pc_headers, timeout=8)
+            raw = res.text.strip()
+            if raw.startswith("json(") and raw.endswith(");"):
+                raw = raw[5:-2]
+            elif raw.startswith("json(") and raw.endswith(")"):
+                raw = raw[5:-1]
+            data = json.loads(raw)
+            if not data or not isinstance(data, dict):
+                continue
+            item = next(iter(data.values()))
+            title = item.get("Name", "")
+            if not title:
+                continue
+            price_obj = item.get("Price", {})
+            price_num = float(price_obj.get("P") or price_obj.get("M") or 0)
+            pic_path = item.get("Pic", {}).get("B") or item.get("Pic", {}).get("S") or ""
+            img_url = f"https://cs-a.ecimg.tw{pic_path}" if pic_path else ""
+            return {
+                "url": url,
+                "title": title,
+                "img": img_url,
+                "price": price_num,
+                "currency": "TWD",
+                "options": [],
+                "sig": sign_price(url, price_num, "TWD")
+            }
+        except Exception:
+            continue
+    return None
 
 def scrape_momo(url):
-    """momo 購物網改抓手機版網頁並指定 Referer 繞過阻擋"""
-    m = re.search(r"i_code=(\d+)", url)
-    if not m:
-        return None
-    i_code = m.group(1)
-    mobile_url = f"https://m.momoshop.com.tw/goods.momo?i_code={i_code}"
+    """momo 購物網解析（支援 momo.dm 短網址展開與多重價格標籤）"""
     momo_headers = {
-        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
         "Referer": "https://m.momoshop.com.tw/",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-TW,zh;q=0.9"
     }
     try:
+        target_url = url
+        # 若為 momo.dm 短網址，先展開取得真實 i_code
+        if "momo.dm" in url.lower():
+            r_head = requests.get(url, headers=momo_headers, allow_redirects=True, timeout=8)
+            target_url = r_head.url
+
+        m = re.search(r"(?:i_code|goodsCode)=(\d+)", target_url)
+        if not m:
+            return None
+        i_code = m.group(1)
+        mobile_url = f"https://m.momoshop.com.tw/goods.momo?i_code={i_code}"
+
         res = requests.get(mobile_url, headers=momo_headers, timeout=10)
         res.encoding = "utf-8"
-        soup = BeautifulSoup(res.text, "html.parser")
+        if res.status_code in (403, 429) or "Access Denied" in res.text:
+            return {
+                "url": url,
+                "title": "momo 阻擋雲端連線，請通知團主補價",
+                "img": "",
+                "price": 0,
+                "currency": "TWD",
+                "options": [],
+                "sig": sign_price(url, 0, "TWD")
+            }
 
-        title = ""
-        og_title = soup.find("meta", property="og:title")
-        if og_title and og_title.get("content"):
-            title = og_title["content"].replace("- momo購物網 - 好評推薦", "").strip()
+        soup = BeautifulSoup(res.text, "html.parser")
+        title, img_url, ld_price, _ = parse_json_ld(soup)
+
+        if not title:
+            og_title = soup.find("meta", property="og:title")
+            if og_title and og_title.get("content"):
+                title = re.sub(r"\s*-\s*momo購物網.*$", "", og_title["content"]).strip()
         if not title:
             t_el = soup.select_one(".prdName, #goodsName, h1")
-            title = t_el.get_text(strip=True) if t_el else url
+            title = t_el.get_text(strip=True) if t_el else ""
 
-        img_url = ""
-        og_img = soup.find("meta", property="og:image")
-        if og_img and og_img.get("content"):
-            img_url = og_img["content"].strip()
+        if not img_url:
+            og_img = soup.find("meta", property="og:image")
+            if og_img and og_img.get("content"):
+                img_url = og_img["content"].strip()
         if img_url.startswith("//"):
             img_url = "https:" + img_url
 
         price_num = 0
-        for sel in [".priceArea .price b", ".prdPrice li:last-child b", ".specialPrice b", "meta[property='product:price:amount']"]:
+        # 1. 優先抓隱藏欄位或手機版促銷價標籤
+        for sel in ["input#promoPrice", "input#goodsPrice", ".priceArea .price b", ".prdPrice li:last-child b", ".specialPrice b", "meta[property='product:price:amount']"]:
             el = soup.select_one(sel)
             if el:
-                val = el.get("content") or el.get_text()
+                val = el.get("value") or el.get("content") or el.get_text()
                 price_num = extract_first_number(val)
                 if price_num > 0:
                     break
 
+        # 2. JSON-LD 價格
+        if not price_num and ld_price:
+            price_num = ld_price
+
+        # 3. 頁面 JS 變數
         if not price_num:
-            js_m = re.search(r"goodsPrice\s*[:=]\s*['\"]?(\d+)['\"]?", res.text)
+            js_m = re.search(r"(?:promoPrice|goodsPrice)\s*[:=]\s*['\"]?(\d+)['\"]?", res.text)
             if js_m:
                 price_num = float(js_m.group(1))
 
@@ -2070,7 +2100,9 @@ def scrape_momo(url):
                 is_soldout = "soldout" in (opt.get("class") or []) or "已售完" in txt
                 options.append({"label": txt.replace("已售完", "").strip(), "in_stock": not is_soldout})
 
-        sig = sign_price(url, price_num, "TWD")
+        if not title:
+            return None
+
         return {
             "url": url,
             "title": title,
@@ -2078,7 +2110,69 @@ def scrape_momo(url):
             "price": price_num,
             "currency": "TWD",
             "options": options,
-            "sig": sig
+            "sig": sign_price(url, price_num, "TWD")
+        }
+    except Exception:
+        return None
+
+def scrape_books(url):
+    """博客來 (books.com.tw) 專屬解析（精準抓取優惠價，避開折數）"""
+    books_headers = {
+        **HEADERS,
+        "Referer": "https://www.books.com.tw/"
+    }
+    try:
+        res = requests.get(url, headers=books_headers, timeout=10)
+        res.encoding = "utf-8"
+        soup = BeautifulSoup(res.text, "html.parser")
+
+        title = ""
+        og_title = soup.find("meta", property="og:title")
+        if og_title and og_title.get("content"):
+            title = re.sub(r"^博客來-", "", og_title["content"]).strip()
+        if not title:
+            h1 = soup.select_one("h1")
+            title = h1.get_text(strip=True) if h1 else ""
+
+        img_url = ""
+        og_img = soup.find("meta", property="og:image")
+        if og_img and og_img.get("content"):
+            img_url = og_img["content"].strip()
+        if img_url.startswith("//"):
+            img_url = "https:" + img_url
+
+        price_num = 0
+        # 1. 優先從優惠價區塊抓最後一個 <b> 或 <strong class="price01">（避免抓到 79 折的 79）
+        price_b_tags = soup.select("ul.price li strong b, ul.price li b, .price01 b, .prod_price b")
+        if price_b_tags:
+            price_num = extract_first_number(price_b_tags[-1].get_text())
+
+        # 2. 次選 meta 標籤
+        if not price_num:
+            for prop in ["product:sale_price:amount", "product:price:amount", "og:price:amount"]:
+                m = soup.find("meta", property=prop)
+                if m and m.get("content"):
+                    price_num = extract_first_number(m["content"])
+                    if price_num > 0:
+                        break
+
+        # 3. 備援：正則搜尋「優惠價：... <b>金額</b>元」
+        if not price_num:
+            m_price = re.search(r"優惠價[^<]*?(?:<[^>]+>)*\s*(\d[\d,]*)\s*(?:<[^>]+>)*\s*元", res.text)
+            if m_price:
+                price_num = extract_first_number(m_price.group(1))
+
+        if not title:
+            return None
+
+        return {
+            "url": url,
+            "title": title,
+            "img": img_url,
+            "price": price_num,
+            "currency": "TWD",
+            "options": [],
+            "sig": sign_price(url, price_num, "TWD")
         }
     except Exception:
         return None
@@ -2089,10 +2183,14 @@ def scrape_product(url):
         res_pc = scrape_pchome(url)
         if res_pc and res_pc.get("title"):
             return res_pc
-    if "momoshop.com.tw" in u_lower:
+    if "momoshop.com.tw" in u_lower or "momo.dm" in u_lower:
         res_mm = scrape_momo(url)
         if res_mm and res_mm.get("title"):
             return res_mm
+    if "books.com.tw" in u_lower:
+        res_bk = scrape_books(url)
+        if res_bk and res_bk.get("title"):
+            return res_bk
 
     currency = guess_currency_by_url(url)
     try:
