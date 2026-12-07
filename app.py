@@ -1147,7 +1147,7 @@ HTML_TEMPLATE = r"""
       const seen = new Set();
       const urls = [];
       for (const part of parts) {
-        const m = part.trim().match(/^(https?:\/\/[^\s"'<>]+)/);
+        const m = part.trim().match(/^(https?://[^\s"'<>]+)/);
         if (m) {
           const clean = m[1].split("#")[0];
           if (!seen.has(clean)) {
@@ -1983,7 +1983,117 @@ def extract_first_number(text):
             return 0
     return 0
 
+def scrape_pchome(url):
+    """PChome 24h 直接呼叫官方商品 API，速度最快且100%準確"""
+    m = re.search(r"/prod/([A-Za-z0-9\-]+)", url)
+    if not m:
+        return None
+    prod_id = m.group(1)
+    api_url = f"https://ecapi-cdn.pchome.com.tw/ecshop/prodapi/v2/prod/{prod_id}&_callback=json"
+    try:
+        res = requests.get(api_url, headers=HEADERS, timeout=8)
+        raw = res.text.strip()
+        if raw.startswith("json(") and raw.endswith(");"):
+            raw = raw[5:-2]
+        elif raw.startswith("json(") and raw.endswith(")"):
+            raw = raw[5:-1]
+        data = json.loads(raw)
+        item = next(iter(data.values()))
+        title = item.get("Name", "")
+        price_obj = item.get("Price", {})
+        price_num = float(price_obj.get("P") or price_obj.get("M") or 0)
+        pic_path = item.get("Pic", {}).get("B") or item.get("Pic", {}).get("S") or ""
+        img_url = f"https://cs-a.ecimg.tw{pic_path}" if pic_path else ""
+        sig = sign_price(url, price_num, "TWD")
+        return {
+            "url": url,
+            "title": title,
+            "img": img_url,
+            "price": price_num,
+            "currency": "TWD",
+            "options": [],
+            "sig": sig
+        }
+    except Exception:
+        return None
+
+def scrape_momo(url):
+    """momo 購物網改抓手機版網頁並指定 Referer 繞過阻擋"""
+    m = re.search(r"i_code=(\d+)", url)
+    if not m:
+        return None
+    i_code = m.group(1)
+    mobile_url = f"https://m.momoshop.com.tw/goods.momo?i_code={i_code}"
+    momo_headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+        "Referer": "https://m.momoshop.com.tw/",
+        "Accept-Language": "zh-TW,zh;q=0.9"
+    }
+    try:
+        res = requests.get(mobile_url, headers=momo_headers, timeout=10)
+        res.encoding = "utf-8"
+        soup = BeautifulSoup(res.text, "html.parser")
+
+        title = ""
+        og_title = soup.find("meta", property="og:title")
+        if og_title and og_title.get("content"):
+            title = og_title["content"].replace("- momo購物網 - 好評推薦", "").strip()
+        if not title:
+            t_el = soup.select_one(".prdName, #goodsName, h1")
+            title = t_el.get_text(strip=True) if t_el else url
+
+        img_url = ""
+        og_img = soup.find("meta", property="og:image")
+        if og_img and og_img.get("content"):
+            img_url = og_img["content"].strip()
+        if img_url.startswith("//"):
+            img_url = "https:" + img_url
+
+        price_num = 0
+        for sel in [".priceArea .price b", ".prdPrice li:last-child b", ".specialPrice b", "meta[property='product:price:amount']"]:
+            el = soup.select_one(sel)
+            if el:
+                val = el.get("content") or el.get_text()
+                price_num = extract_first_number(val)
+                if price_num > 0:
+                    break
+
+        if not price_num:
+            js_m = re.search(r"goodsPrice\s*[:=]\s*['\"]?(\d+)['\"]?", res.text)
+            if js_m:
+                price_num = float(js_m.group(1))
+
+        options = []
+        for opt in soup.select("#specList li, .specBox li"):
+            txt = opt.get_text(strip=True)
+            if txt and "請選擇" not in txt:
+                is_soldout = "soldout" in (opt.get("class") or []) or "已售完" in txt
+                options.append({"label": txt.replace("已售完", "").strip(), "in_stock": not is_soldout})
+
+        sig = sign_price(url, price_num, "TWD")
+        return {
+            "url": url,
+            "title": title,
+            "img": img_url,
+            "price": price_num,
+            "currency": "TWD",
+            "options": options,
+            "sig": sig
+        }
+    except Exception:
+        return None
+
 def scrape_product(url):
+    u_lower = url.lower()
+    if "pchome.com.tw" in u_lower:
+        res_pc = scrape_pchome(url)
+        if res_pc and res_pc.get("title"):
+            return res_pc
+    if "momoshop.com.tw" in u_lower:
+        res_mm = scrape_momo(url)
+        if res_mm and res_mm.get("title"):
+            return res_mm
+
     currency = guess_currency_by_url(url)
     try:
         res = requests.get(url, headers=HEADERS, timeout=10)
