@@ -24,6 +24,47 @@ FIREBASE_URL = os.environ.get("FIREBASE_URL", "").strip().rstrip("/")
 ADMIN_PIN = os.environ.get("ADMIN_PIN", "1234").strip()
 SIGN_SECRET = (os.environ.get("SECRET_KEY") or f"{ADMIN_PIN}_chiikawa_sign_v1").encode("utf-8")
 
+# === Firebase service account 驗證（2026-12-17 新增）===
+_fb_creds = None
+_fb_auth_logged = False
+def fb_params(extra=None):
+    """回傳帶 access_token 的 params；未設定金鑰時回傳空 dict（維持舊行為）。
+
+    重要：驗證失敗會印到 Render Logs（[firebase-auth] FAIL ...），不會印出金鑰。
+    鎖死規則前，務必先確認 Logs 出現 [firebase-auth] OK，否則商店會讀不到資料。
+    """
+    global _fb_creds, _fb_auth_logged
+    raw = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    if not raw:
+        if not _fb_auth_logged:
+            print("[firebase-auth] FAIL: FIREBASE_SERVICE_ACCOUNT_JSON 未設定，仍以未驗證方式連線", flush=True)
+            _fb_auth_logged = True
+        return dict(extra or {})
+    try:
+        if _fb_creds is None:
+            from google.oauth2 import service_account
+            _fb_creds = service_account.Credentials.from_service_account_info(
+                json.loads(raw),
+                scopes=["https://www.googleapis.com/auth/firebase.database",
+                        "https://www.googleapis.com/auth/userinfo.email"])
+        if not _fb_creds.valid:
+            from google.auth.transport.requests import Request as _GARequest
+            _fb_creds.refresh(_GARequest())
+        if not _fb_auth_logged:
+            print("[firebase-auth] OK: service account token 取得成功，可以鎖死規則", flush=True)
+            _fb_auth_logged = True
+        p = {"access_token": _fb_creds.token}
+        if extra:
+            p.update(extra)
+        return p
+    except Exception as e:
+        if not _fb_auth_logged:
+            print(f"[firebase-auth] FAIL: {type(e).__name__}: {str(e)[:200]}", flush=True)
+            _fb_auth_logged = True
+        return dict(extra or {})
+# === 新增結束 ===
+
+
 LOCAL_ROOMS = {}
 FAILED_ADMIN_LOG = {}  # {ip: {"count": int, "until": float}}
 TW_TZ = timezone(timedelta(hours=8))
@@ -1569,7 +1610,7 @@ def get_room_bundle(room_id):
             LOCAL_ROOMS[room_id] = {"state": default_room_state(), "presence": {}}
         return LOCAL_ROOMS[room_id]
     try:
-        res = requests.get(f"{FIREBASE_URL}/rooms/{quote(room_id)}.json", timeout=6)
+        res = requests.get(f"{FIREBASE_URL}/rooms/{quote(room_id)}.json", params=fb_params(), timeout=6)
         data = res.json()
         if isinstance(data, dict):
             st = default_room_state()
@@ -1594,6 +1635,7 @@ def update_presence(room_id, cid, name):
         requests.patch(
             f"{FIREBASE_URL}/rooms/{quote(room_id)}/presence.json",
             json={cid: {"name": name, "ts": now}},
+            params=fb_params(),
             timeout=5
         )
     except Exception:
@@ -1606,7 +1648,7 @@ def save_room_state(room_id, state):
         LOCAL_ROOMS[room_id]["state"] = state
         return True
     try:
-        res = requests.put(f"{FIREBASE_URL}/rooms/{quote(room_id)}/state.json", json=state, timeout=6)
+        res = requests.put(f"{FIREBASE_URL}/rooms/{quote(room_id)}/state.json", json=state, params=fb_params(), timeout=6)
         return res.ok
     except Exception:
         return False
@@ -1659,7 +1701,7 @@ def api_rooms():
         if not FIREBASE_URL:
             return jsonify({"ok": True, "rooms": list(LOCAL_ROOMS.keys())})
         try:
-            res = requests.get(f"{FIREBASE_URL}/rooms.json?shallow=true", timeout=6)
+            res = requests.get(f"{FIREBASE_URL}/rooms.json", params=fb_params({"shallow": "true"}), timeout=6)
             data = res.json()
             rooms = list(data.keys()) if isinstance(data, dict) else []
             return jsonify({"ok": True, "rooms": rooms})
@@ -1676,7 +1718,7 @@ def api_rooms():
         LOCAL_ROOMS.pop(room_id, None)
         return jsonify({"ok": True})
     try:
-        requests.delete(f"{FIREBASE_URL}/rooms/{quote(room_id)}.json", timeout=6)
+        requests.delete(f"{FIREBASE_URL}/rooms/{quote(room_id)}.json", params=fb_params(), timeout=6)
         return jsonify({"ok": True})
     except Exception:
         return jsonify({"ok": False})
