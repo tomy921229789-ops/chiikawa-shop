@@ -1598,8 +1598,13 @@ HTML_TEMPLATE = r"""
 """
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7,ja;q=0.6,ko;q=0.5"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7,ja;q=0.6,ko;q=0.5",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
 }
 
 SUPPORTED_CURRENCIES = {"KRW", "JPY", "CNY", "USD", "AUD", "TWD"}
@@ -1926,36 +1931,65 @@ def guess_currency_by_url(url):
         return "CNY"
     if any(k in u for k in [".com.au", ".au/", "amazon.com.au"]):
         return "AUD"
-    if any(k in u for k in [".com.tw", ".tw/", "momoshop", "pchome", "shopee.tw", "pinkoi"]):
+    if any(k in u for k in [".com.tw", ".tw/", "momoshop", "momo", "pchome", "shopee", "pinkoi", "books.com.tw", "ruten"]):
         return "TWD"
     if any(k in u for k in [".kr", "lostmanagementcities", "musinsa", "29cm", "wconcept"]):
         return "KRW"
     return "USD"
 
+def _find_product(obj):
+    if isinstance(obj, dict):
+        t = obj.get("@type")
+        if t == "Product" or (isinstance(t, list) and "Product" in t):
+            return obj
+        for v in obj.values():
+            r = _find_product(v)
+            if r:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find_product(v)
+            if r:
+                return r
+    return None
+
 def parse_json_ld(soup):
     for script in soup.find_all("script", type="application/ld+json"):
         try:
             data = json.loads(script.string or "")
-            items = data if isinstance(data, list) else data.get("@graph", [data])
-            for obj in items:
-                if not isinstance(obj, dict):
-                    continue
-                if obj.get("@type") in ("Product", ["Product"]):
-                    title = obj.get("name", "")
-                    img = obj.get("image", "")
-                    if isinstance(img, list) and img:
-                        img = img[0]
-                    if isinstance(img, dict):
-                        img = img.get("url", "")
-                    offers = obj.get("offers", {})
-                    if isinstance(offers, list) and offers:
-                        offers = offers[0]
-                    price = offers.get("price") or offers.get("lowPrice") or 0
-                    curr = offers.get("priceCurrency", "")
-                    return title, img, float(price) if price else 0, curr.upper()
+            obj = _find_product(data)
+            if not obj:
+                continue
+            title = obj.get("name", "")
+            img = obj.get("image", "")
+            if isinstance(img, list) and img:
+                img = img[0]
+            if isinstance(img, dict):
+                img = img.get("url", "")
+            offers = obj.get("offers", {})
+            if isinstance(offers, list) and offers:
+                offers = offers[0]
+            if not isinstance(offers, dict):
+                offers = {}
+            price = offers.get("price") or offers.get("lowPrice") or 0
+            if not price and isinstance(offers.get("priceSpecification"), dict):
+                price = offers["priceSpecification"].get("price") or 0
+            curr = offers.get("priceCurrency", "")
+            return title, img, float(str(price).replace(",", "")) if price else 0, str(curr).upper()
         except Exception:
             continue
     return "", "", 0, ""
+
+BLOCKED_MARKERS = ["access denied", "attention required", "cloudflare", "just a moment",
+                   "請先登入", "login required", "captcha", "verify you are human", "are you a robot"]
+
+def site_label(url):
+    u = url.lower()
+    for k, label in [("momoshop", "momo"), ("pchome", "PChome"), ("shopee", "蝦皮"),
+                     ("taobao", "淘寶"), ("tmall", "天貓"), ("books.com.tw", "博客來")]:
+        if k in u:
+            return label
+    return "該網站"
 
 def parse_options_and_stock(url, html_text, soup):
     options = []
@@ -2028,9 +2062,13 @@ def extract_first_number(text):
 def scrape_product(url):
     currency = guess_currency_by_url(url)
     try:
-        res = requests.get(url, headers=HEADERS, timeout=10)
+        res = requests.get(url, headers=HEADERS, timeout=12, allow_redirects=True)
         res.encoding = res.apparent_encoding or 'utf-8'
         soup = BeautifulSoup(res.text, 'html.parser')
+        page_title = (soup.title.string or "").strip() if soup.title and soup.title.string else ""
+        if res.status_code in (401, 403, 429) or any(m in page_title.lower() for m in BLOCKED_MARKERS):
+            sig = sign_price(url, 0, currency)
+            return {"url": url, "title": f"抓取被{site_label(url)}擋下，請團主手動補價", "img": "", "price": 0, "currency": currency, "options": [], "sig": sig}
 
         title, img_url, ld_price, ld_curr = parse_json_ld(soup)
         if ld_curr in SUPPORTED_CURRENCIES:
@@ -2082,6 +2120,39 @@ def scrape_product(url):
                 val = price_el.get("content") or price_el.get_text()
                 price_num = extract_first_number(val)
 
+        if not price_num:
+            # 內嵌 JSON 價格（Next.js / React 站常見）
+            for pat in [r'"salePrice"\s*:\s*"?([\d,]+(?:\.\d+)?)',
+                        r'"finalPrice"\s*:\s*"?([\d,]+(?:\.\d+)?)',
+                        r'"discountPrice"\s*:\s*"?([\d,]+(?:\.\d+)?)',
+                        r'"price"\s*:\s*"(\d[\d,]*(?:\.\d+)?)"',
+                        r'"price"\s*:\s*(\d+(?:\.\d+)?)']:
+                m = re.search(pat, res.text)
+                if m:
+                    v = extract_first_number(m.group(1))
+                    if v > 0:
+                        price_num = v
+                        break
+        if not price_num and "/products/" in url:
+            # Shopify 商品 JSON
+            try:
+                base = url.split("?")[0].rstrip("/")
+                s_res = requests.get(f"{base}.json", headers=HEADERS, timeout=6)
+                if s_res.ok:
+                    variants = s_res.json().get("product", {}).get("variants", [])
+                    prices = [float(v["price"]) for v in variants if v.get("price")]
+                    if prices:
+                        price_num = min(prices)
+            except Exception:
+                pass
+        if not price_num:
+            # 價格文字（NT$ / $ / ¥ / ₩ 開頭，取第一個合理值）
+            m = re.search(r"(?:NT\$|TWD|¥|￥|₩|\$)\s*([\d,]{2,}(?:\.\d+)?)", soup.get_text(" "))
+            if m:
+                price_num = extract_first_number(m.group(1))
+        if not price_num and not img_url and len(res.text) < 200000 and site_label(url) in ("蝦皮", "淘寶", "天貓", "momo"):
+            sig = sign_price(url, 0, currency)
+            return {"url": url, "title": f"{site_label(url)}價格需登入/JS載入抓不到，請團主手動補價", "img": img_url, "price": 0, "currency": currency, "options": [], "sig": sig}
         options = parse_options_and_stock(url, res.text, soup)
         sig = sign_price(url, price_num, currency)
 
@@ -2098,7 +2169,25 @@ def index():
 def api_fetch():
     raw_text = (request.json or {}).get("text", "")
     urls = extract_urls(raw_text)
-    items = [scrape_product(url) for url in urls]
+    items = []
+    for url in urls:
+        item = scrape_product(url)
+        if not item.get("price"):
+            # 貼上文字裡若在連結後面寫了價格（例：連結 NT$220 / ¥99），用它補價
+            idx = raw_text.find(url)
+            tail = raw_text[idx + len(url): idx + len(url) + 60] if idx >= 0 else ""
+            m = re.search(r"(NT\$|TWD|¥|￥|RMB|CNY|₩|KRW|\$)\s*([\d,]+(?:\.\d+)?)", tail)
+            if m:
+                sym, val = m.group(1), extract_first_number(m.group(2))
+                if val > 0:
+                    curr_map = {"NT$": "TWD", "TWD": "TWD", "¥": "JPY", "￥": "CNY", "RMB": "CNY",
+                                "CNY": "CNY", "₩": "KRW", "KRW": "KRW", "$": item.get("currency", "TWD")}
+                    item["price"] = val
+                    item["currency"] = curr_map.get(sym, item.get("currency", "TWD"))
+                    if "手動補價" in item.get("title", ""):
+                        item["title"] = f"{site_label(url)}商品（價格由貼上文字帶入）"
+                    item["sig"] = sign_price(url, item["price"], item["currency"])
+        items.append(item)
     return jsonify({"items": items})
 
 @app.route("/api/export", methods=["POST"])
